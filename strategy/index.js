@@ -1,4 +1,6 @@
-// Daily cost-aware multi-sleeve portfolio strategy with causal return and risk estimation.
+import { createEstimator } from './posterior.js';
+import { createExecution } from './execution.js';
+// Daily reference portfolio plus event-driven repricing from closed bars.
 import { anchorAlpha, anchorConfidence, createAnchorState, updateAnchorState } from './anchor.js';
 import { applyAdaptiveBand, stepChallengerQP } from './challenger.js';
 import { createChallengerState, snapshotPreDrift, updateChallengerState } from './challenger-state.js';
@@ -25,7 +27,8 @@ const INIT_L2 = 2.4;
 const DAILY_L2 = 1.8;
 const L2_EXIT_MULT = 0.35;
 const MIN_WARMUP = 168;
-const OUTER_HEAD_W = 0.5;
+const OUTER_HEAD_W = 0.3;
+const RAW_HEAD_W = 0.5;
 
 function estimateCost(symbol, bar) {
   const fee = FEE_BPS[symbol] ?? 4;
@@ -172,13 +175,64 @@ function createBaselineSleeve() {
   };
 }
 
+// Pool openings are compared to the previous close. Each first hop enters once.
+function observeBar(hour, lp, last, oldDepth, ok) {
+  const gaps = new Float64Array(M), r = new Float64Array(M);
+  let u = 0, depth = 0;
+  for (let i = 0; i < M; i++) {
+    const b = hour.bars[SYMBOLS[i]];
+    const hl = Math.log(b.h / b.l), co = Math.log(b.c / b.o);
+    const range = Math.sqrt(Math.max(1e-7, 0.5 * hl * hl - (2 * Math.LN2 - 1) * co * co));
+    u += Math.log(Math.max(0.0005, Math.min(0.045, range)));
+    depth += Math.log(b.c_depth[0]);
+    gaps[i] = Math.log(b.o_depth[0] / oldDepth[i]);
+    r[i] = lp[i] - last[i];
+  }
+  gaps.sort();
+  const gap = (gaps[3] + gaps[4]) / 2;
+  let agree = 0;
+  for (let i = 0; i < M; i++) if (Math.abs(gaps[i] - gap) < 0.002) agree++;
+  const edge = Math.abs(gap) > 0.1 && agree >= 6 ? Math.sign(gap) : 0;
+  const y = new Float64Array([r[0], r[1], r[3], r[4], 0.5 * (r[2] + r[5]), r[6], r[7]]);
+  return { y, u: u / M, depth: depth / M, gap, edge, spread: lp[2] - lp[5], ok, hour: (hour.t / HOUR_MS) % 24 };
+}
+
+function createForecast() {
+  const estimate = createEstimator(), last = new Float64Array(M), oldDepth = new Float64Array(M);
+  let ready = false, carried = false;
+  return (hour, lp) => {
+    const filled = SYMBOLS.some(s => hour.bars[s].filled);
+    const value = ready ? estimate(observeBar(hour, lp, last, oldDepth, !filled && !carried)) : null;
+    for (let i = 0; i < M; i++) {
+      last[i] = lp[i];
+      oldDepth[i] = hour.bars[SYMBOLS[i]].c_depth[0];
+    }
+    carried = filled;
+    ready = true;
+    return value;
+  };
+}
+
+function blendReference(holder, drift, headVec, chalVec, weight, costs, tUse, lateEntered, target) {
+  for (let i = 0; i < M; i++) target[i] = weight * headVec[i] + (1 - weight) * chalVec[i];
+  applyAdaptiveBand(holder, drift, target, costs, tUse, lateEntered);
+  holder.hasEntered = true;
+  for (let i = 0; i < M; i++) holder.curBook[i] = target[i];
+  return quantiseWeights(holder.curBook);
+}
+
 export function createStrategy() {
+  const estimate = createForecast();
+  const execute = createExecution();
   const baseline = createBaselineSleeve();
   const chal = createChallengerState();
+  const rawHolder = { hasEntered: false, curBook: new Array(M).fill(0) };
   const cNow = new Array(M).fill(0);
   const lp = new Array(M).fill(0);
   const costs = new Array(M).fill(0);
   const target = new Array(M).fill(0);
+  let reference = null;
+  let rawHead = null;
   let book = {};
 
   return {
@@ -189,6 +243,7 @@ export function createStrategy() {
         lp[i] = Math.log(bar.c);
         costs[i] = estimateCost(SYMBOLS[i], bar);
       }
+      const forecast = estimate(hour, lp);
       const barsBefore = baseline.drift.bars;
       snapshotPreDrift(chal, baseline.drift);
       const qpTrig = baseline.step(hour, cNow, lp, costs);
@@ -196,13 +251,11 @@ export function createStrategy() {
 
       if (qpTrig) {
         const { tUse, lateEntered } = stepChallengerQP(chal, baseline.drift, baseline.headVec, costs);
-        for (let i = 0; i < M; i++) {
-          target[i] = OUTER_HEAD_W * baseline.headVec[i] + (1 - OUTER_HEAD_W) * chal.chalVec[i];
-        }
-        applyAdaptiveBand(chal, baseline.drift, target, costs, tUse, lateEntered);
-        chal.hasEntered = true;
-        for (let i = 0; i < M; i++) chal.curBook[i] = target[i];
-        book = quantiseWeights(chal.curBook);
+        reference = blendReference(chal, baseline.drift, baseline.headVec, chal.chalVec, OUTER_HEAD_W, costs, tUse, lateEntered, target);
+        rawHead = blendReference(rawHolder, baseline.drift, baseline.headVec, chal.chalVec, RAW_HEAD_W, costs, tUse, lateEntered, target);
+        book = forecast ? quantiseWeights(execute(forecast, reference, rawHead, costs, hour.t)) : reference;
+      } else if (forecast && reference !== null) {
+        book = quantiseWeights(execute(forecast, reference, rawHead, costs, hour.t));
       }
       return { ...book };
     },
