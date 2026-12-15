@@ -5,6 +5,7 @@ import { anchorAlpha, anchorConfidence, createAnchorState, updateAnchorState } f
 import { applyAdaptiveBand, stepChallengerQP } from './challenger.js';
 import { createChallengerState, snapshotPreDrift, updateChallengerState } from './challenger-state.js';
 import { createDriftState, driftAlpha, driftConfidence, updateDriftState } from './drift.js';
+import { createJointBook } from './joint-book.js';
 import { solveL1QP } from './optimizer.js';
 import { baseStressCovariance, stressCovariance } from './risk.js';
 import { FEE_BPS, REFERENCE_TRADE_USDC, SLIPPAGE_BPS, SYMBOLS } from './universe.js';
@@ -194,15 +195,20 @@ function observeBar(hour, lp, last, oldDepth, ok) {
   for (let i = 0; i < M; i++) if (Math.abs(gaps[i] - gap) < 0.002) agree++;
   const edge = Math.abs(gap) > 0.1 && agree >= 6 ? Math.sign(gap) : 0;
   const y = new Float64Array([r[0], r[1], r[3], r[4], 0.5 * (r[2] + r[5]), r[6], r[7]]);
-  return { y, u: u / M, depth: depth / M, gap, edge, spread: lp[2] - lp[5], ok, hour: (hour.t / HOUR_MS) % 24 };
+  return { y, r, u: u / M, depth: depth / M, gap, edge, spread: lp[2] - lp[5], ok, hour: (hour.t / HOUR_MS) % 24 };
 }
 
-function createForecast() {
+function createForecast(joint) {
   const estimate = createEstimator(), last = new Float64Array(M), oldDepth = new Float64Array(M);
   let ready = false, carried = false;
   return (hour, lp) => {
     const filled = SYMBOLS.some(s => hour.bars[s].filled);
-    const value = ready ? estimate(observeBar(hour, lp, last, oldDepth, !filled && !carried)) : null;
+    let value = null;
+    if (ready) {
+      const seen = observeBar(hour, lp, last, oldDepth, !filled && !carried);
+      joint.observe(hour, lp, seen); // first: the estimator may overwrite the edge
+      value = estimate(seen);
+    }
     for (let i = 0; i < M; i++) {
       last[i] = lp[i];
       oldDepth[i] = hour.bars[SYMBOLS[i]].c_depth[0];
@@ -222,7 +228,8 @@ function blendReference(holder, drift, headVec, chalVec, weight, costs, tUse, la
 }
 
 export function createStrategy() {
-  const estimate = createForecast();
+  const joint = createJointBook();
+  const estimate = createForecast(joint);
   const execute = createExecution();
   const baseline = createBaselineSleeve();
   const chal = createChallengerState();
@@ -257,7 +264,8 @@ export function createStrategy() {
       } else if (forecast && reference !== null) {
         book = quantiseWeights(execute(forecast, reference, rawHead, costs, hour.t));
       }
-      return { ...book };
+      const final = joint.decide((hour.t / HOUR_MS) % 24, costs, book);
+      return final ? quantiseWeights(final) : { ...book };
     },
   };
 }
