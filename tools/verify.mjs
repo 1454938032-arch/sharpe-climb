@@ -8,7 +8,7 @@
 //   expect.json         the case store's composed expect: "synthetic/v<N>" {version, gen, gen_sha256, prior,
 //                       prior_sha256, key, layout}, the highest N read (tools/synthetic.mjs), its generator held to
 //                       its sha256 and loaded from this stage's scratch
-//   export/<result>     what tools/run.mjs wrote in stage one (makefun/sharpe-climb-run/v2): of it this stage takes the
+//   export/<result>     what tools/run.mjs wrote in stage one (makefun/sharpe-climb-run/v3): of it this stage takes the
 //                       markets it names (held to its own), each arm's status, blame, failure and `books` alone, and
 //                       believes none of its numbers
 //   files/<path>        the submission's authentic bytes, each held to job.submission's digest and size
@@ -30,11 +30,12 @@
 //   2. the head's tree unreadable; the paths not generated; stage one's result     FAULT verify_fault
 //        unreadable, not a check's, naming a fault, or of other
 //        markets (version, generator, prior, layout, trees or any path's bars);
-//        the head arm not ok or off its shape; a candidate failure that is the
-//        house's (blame `house`: setup, spawn)
+//        the head arm not ok or off its shape (one run or two, every one ok
+//        and alike); a candidate failure that is the house's (blame `house`:
+//        setup, spawn)
 //      the candidate crashed, stalled, answered off the contract or answered     REJECTED wrong_output
 //        differently between its runs (blame `candidate`), or its books are off
-//        their shape
+//        their shape (one run or two, every one ok and alike)
 //   3. the candidate's mean gross exposure under MAKEFUN_MIN_MEAN_GROSS, or its   REJECTED test_failed
 //        invested share under MAKEFUN_MIN_INVESTED_SHARE (the floors)
 //   4. t = (Δ̂ − c) / SE under the critical value, or no t (an arm with no       REJECTED not_reproduced ("below the
@@ -48,7 +49,19 @@
 //     past MAKEFUN_PEEK_IC: no causal change can see the hour it earns, so this
 //     is the mark of an escape that read the hidden input. Δ̂ and the
 //     candidate's own Sharpe ratio are never held
+//   an accept of a candidate that ran once: stage one's screen (THE RUNS)        FAULT verify_fault (the house's stage
+//     owed it a second run, so the runner and this stage disagree                  one: run afresh, never resumed)
 //   else ACCEPTED, dedup_key `change:<32 hex>` (dedupKeyOf), measured_class from the shrunk gain (engine.mjs classOf)
+//
+// THE RUNS (tools/run.mjs THE ARMS). Stage one runs a check's head once (its determinism is the whole-tree check's
+// proof, two runs of it held equal) and the candidate once, then a second time only past its screen: t of the bar's
+// paired test (screenT below, the very judgePaths this stage judges with) under the default constants, above 0. The
+// defaults are the loosest margin the house may set and t does not read the critical value, so a candidate this stage
+// would accept, its t at least a critical value of 4.25 or more, always passes that screen: an ACCEPTED needs the
+// candidate's two runs, alike. One that ran once is judged on that run, and if that run would be accepted the runner
+// skipped a run it owed (a fault or a tampered runner: never expected), which buys nothing: FAULT verify_fault. An
+// accept past the tripwire stays FAULT implausible_gain however many runs it had (held for a person either way). A
+// whole-tree run's arm (verify-tree.mjs) needs its two runs, alike.
 //
 // THE DEDUP KEY. `change:` and the first 32 hex of the sha256 of JSON.stringify of the sorted [path, sha256] pairs of
 // the submission's strategy/ files (sorted by path, code-unit order; sha256 of each file's bytes, the job's blob
@@ -70,11 +83,11 @@
 //
 // It prints exactly two machine lines, MANIFEST then VERDICT, and exits 0 ACCEPTED, 1 REJECTED, 3 FAULT; everything
 // else goes to stderr. The MANIFEST names the markets (version, generator and prior digests, the layout, the trees,
-// the digest of the paths' digests), the constants as read, the scope, the gate, each arm's books' digest, and once
-// the run is judged the figures: per arm (and per arm at 2x costs) the Sharpe ratio over all scored hours, mean gross
-// exposure, invested share, turnover, cost per path and the per-path Sharpe's spread; the floors; the test (Δ̂, SE,
-// t, ρ, the margin, the critical value, its degrees of freedom, whether the head was far); the costs; the peek
-// signature against its tripwire; the shrunk gain and the class.
+// the digest of the paths' digests), the constants as read, the scope, the gate, each arm's books' digest and how many
+// runs it ran (run.runs), and once the run is judged the figures: per arm (and per arm at 2x costs) the Sharpe ratio
+// over all scored hours, mean gross exposure, invested share, turnover, cost per path and the per-path Sharpe's
+// spread; the floors; the test (Δ̂, SE, t, ρ, the margin, the critical value, its degrees of freedom, whether the head
+// was far); the costs; the peek signature against its tripwire; the shrunk gain and the class.
 
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
@@ -83,6 +96,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ALPHA, booksIssue, COST_STRESS, FAR_CRITICAL, FAR_HEAD_SHARPE, judgePaths, MAX_TURNOVER_RATIO, studentTQuantile } from './engine.mjs';
 import { pathMatches } from './gate/globs.mjs';
+// A cycle (run.mjs reads screenT from here): neither module uses the other's bindings before its functions run.
 import { RESULT_SCHEMA as RUN_SCHEMA, RUNS, targetsDigest } from './run.mjs';
 import { generatePaths, readStageTwoSynthetic, STRATEGY_DIR, TREE_RUN_DIGEST, treeDigest, treePairsOf } from './synthetic.mjs';
 
@@ -291,8 +305,12 @@ export function readResult(input, job, markets, mode) {
   return { result: r, sha256: read.sha256 };
 }
 
-/** Why an `ok` arm's books are off their shape (one array a scored hour a path, the runs alike), or null. */
-export function armShapeIssue(arm, markets) {
+/**
+ * Why an `ok` arm's books are off their shape (one array a scored hour a path, the runs alike), or null. `runs` the
+ * least and most runs the arm may carry (THE RUNS): a check's head [1, RUNS], its candidate [1, RUNS], a whole-tree
+ * run's arm [RUNS, RUNS].
+ */
+export function armShapeIssue(arm, markets, runs = [RUNS, RUNS]) {
   const b = arm.books;
   if (!Array.isArray(b) || b.length !== markets.length) return `its books are not one list per path (${markets.length})`;
   for (let p = 0; p < b.length; p++) {
@@ -301,7 +319,9 @@ export function armShapeIssue(arm, markets) {
   }
   const digest = targetsDigest(b);
   if (arm.books_sha256 !== digest) return 'its books do not hash to its books_sha256';
-  if (!Array.isArray(arm.runs) || arm.runs.length !== RUNS || !arm.runs.every((r) => isObject(r) && r.ok === true && r.books_sha256 === digest && r.answers_sha256 === arm.answers_sha256)) return `its ${RUNS} runs do not each end ok on its answers' digest`;
+  const [least, most] = runs;
+  const counted = least === most ? `its ${least} runs` : `its ${least} to ${most} runs`;
+  if (!Array.isArray(arm.runs) || arm.runs.length < least || arm.runs.length > most || !arm.runs.every((r) => isObject(r) && r.ok === true && r.books_sha256 === digest && r.answers_sha256 === arm.answers_sha256)) return `${counted} do not each end ok on its answers' digest`;
   return null;
 }
 
@@ -314,15 +334,16 @@ const failureText = (arm) => {
 };
 
 /**
- * One arm of stage one's result judged (the header's step 2): {books} for an arm whose answers stand, else {fault}
- * (the house's) or {reject} (the arm's own, `own` naming whose: 'candidate' or 'tree').
+ * One arm of stage one's result judged (the header's step 2): {books, digest, runs} for an arm whose answers stand
+ * (runs: how many it ran), else {fault} (the house's) or {reject} (the arm's own, `own` naming whose: 'candidate' or
+ * 'tree'; null: a check's head). Its runs are counted by whose it is (THE RUNS).
  */
 export function armOf(arm, markets, name, own) {
   if (!isObject(arm)) return { fault: `stage one's result has no ${name} arm` };
   if (arm.blame === 'house') return { fault: `the ${name} arm failed on the house's side (${failureText(arm)})` };
   if (arm.status === 'ok') {
-    const issue = armShapeIssue(arm, markets);
-    if (issue === null) return { books: arm.books, digest: arm.books_sha256 };
+    const issue = armShapeIssue(arm, markets, own === 'tree' ? [RUNS, RUNS] : [1, RUNS]);
+    if (issue === null) return { books: arm.books, digest: arm.books_sha256, runs: arm.runs.length };
     return own === null ? { fault: `the ${name} arm's books are off their shape: ${issue}` } : { reject: `the ${name} arm's books are off their shape: ${issue}` };
   }
   if (arm.status !== 'failed' && arm.status !== 'nondeterministic') return { fault: `the ${name} arm's status is off its shape` };
@@ -359,6 +380,17 @@ const pct = (x) => `${fmt(x * 100)}%`;
 
 /** The engine options of the constants `k`. */
 export const judgeOptions = (k) => ({ critical: k.critical, farSharpe: k.far_sharpe, farCritical: k.far_critical, marginFloor: k.margin_floor, marginShare: k.margin_share, minMeanGross: k.min_mean_gross, minInvestedShare: k.min_invested_share, tau: k.tau });
+
+/**
+ * Stage one's screen (THE RUNS; tools/run.mjs THE ARMS): t of the bar's paired test, from judgePaths as judgeBar
+ * judges, over the head's and a candidate's books on `markets` under the default constants (constantsOf with no
+ * environment: the least margin the bar allows), or null when the test gives none. Stage one runs it; this stage
+ * never reads its answer.
+ */
+export function screenT(markets, head, candidate) {
+  const { constants } = constantsOf({}, markets.length);
+  return judgePaths(markets, head, candidate, judgeOptions(constants)).test.t;
+}
 
 /**
  * The bar (the header's steps 3 to 5 and the tripwire) over both arms' books on every path: {figures, verdict}. `k`
@@ -457,12 +489,17 @@ export async function runVerify({ input, base = BASE, output, env = process.env,
   if (head.fault) return done('FAULT', 'verify_fault', head.fault);
   const cand = armOf(rr.result.arms.candidate, markets, 'candidate', 'candidate');
   if (cand.fault) return done('FAULT', 'verify_fault', cand.fault);
-  manifest.run = { head: head.digest, candidate: cand.digest ?? null };
+  manifest.run = { head: head.digest, candidate: cand.digest ?? null, runs: { head: head.runs, candidate: cand.runs ?? null } };
   if (cand.reject) return done('REJECTED', 'wrong_output', cand.reject);
 
   const b = judgeBar(markets, head.books, cand.books, m.k, dedupKeyOf(s.files));
   manifest.figures = b.figures;
   const { outcome, reason_class, detail, ...extra } = b.verdict;
+  // THE RUNS: an accept needs the candidate's two runs, alike; one that ran once was owed its second by the screen.
+  if (outcome === 'ACCEPTED' && cand.runs < RUNS) {
+    const t = b.figures.test;
+    return done('FAULT', 'verify_fault', `the candidate arm failed on the house's side (it ran ${cand.runs} of the ${RUNS} runs an accept needs, though its figures clear the bar: t ${fmt(t.t)} >= ${fmt(t.critical)}, so stage one's screen owed it a second run; the runner and this stage disagree, and nothing is credited on one run)`);
+  }
   return done(outcome, reason_class, detail, extra);
 }
 

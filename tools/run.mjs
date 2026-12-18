@@ -12,12 +12,23 @@
 // the trees the digests of ./strategy and the head's strategy/; a whole-tree run seeds with TREE_RUN_DIGEST. None of
 // it is ever in a strategy's process: the child reads only its strategy directory.
 //
-// THE ARMS. A check runs two, each twice, one run at a time, in this order: head, head, candidate, candidate.
-//   - head       /base/strategy (--head): the staged head, read-only, as the house staged it;
-//   - candidate  ./strategy (--strategy): the merged tree's, the submission's files over the head.
-// A tree run (--tree, the whole-tree check) runs one arm, `head`, from ./strategy: there the working tree is the tree
-// under check. The head's two runs end before any candidate code is loaded, in another process, so nothing a candidate
-// does reaches the head's answers.
+// THE ARMS. A check runs two, one run at a time, in this order: head, candidate, and the candidate again only past the
+// screen (two runs a check; three for a candidate past it):
+//   - head       /base/strategy (--head): the staged head, read-only, as the house staged it. It runs once (HEAD_RUNS):
+//                its determinism is the whole-tree check's to prove (two runs of the tree, held equal), and host.mjs
+//                takes the clock, the randomness and the shared memory out of its context, so a second run here would
+//                answer the same. If it does not run whole, no candidate runs (FAULT verify_fault: the house's);
+//   - candidate  ./strategy (--strategy): the merged tree's, the submission's files over the head. It runs once; then
+//                THE SCREEN: the bar's paired test (verify.mjs screenT: engine.mjs judgePaths, as stage two judges)
+//                on the head's books and the candidate's under the default constants, the loosest margin the house
+//                may set, so its t is at least any t stage two computes. Only when that t is above 0 does the
+//                candidate run a second time, the determinism an accept needs (stage two accepts no candidate on one
+//                run). A candidate at or under t 0 cannot clear the bar (its critical value is at least 4.25), so its
+//                one run is judged. A screen that cannot be computed runs the second run.
+// A tree run (--tree, the whole-tree check) runs one arm, `head`, from ./strategy, twice (RUNS): there the working tree
+// is the tree under check, and those two runs are the determinism proof that lets a check run the head once. The
+// head's run ends before any candidate code is loaded, in another process, so nothing a candidate does reaches the
+// head's answers.
 //
 // ONE RUN is one child process, tools/host.mjs (its header: node's permission model reading only the strategy
 // directory and host.mjs, no write, child process, worker, addon or WASI; the strategy in a vm context with code
@@ -30,7 +41,9 @@
 // THE BUDGETS, every one inside the untrusted seat's 900 s wall (validators/command config.ts COMMAND_LIMITS):
 //   - load_ms  a path's load: the modules' evaluation and createStrategy() (10 s);
 //   - hour_ms  one hour's answer, from its line written to its answer read (2 s);
-//   - run_ms   one run, start to last answer of the last path (180 s); four runs at most 720 s.
+//   - run_ms   one run, start to last answer of the last path (180 s); a check's three runs at most (head, candidate,
+//              candidate) 540 s, a tree run's two 360 s. The campaign names its own (campaign.yaml run_cmd: --run-ms,
+//              --hour-ms).
 // The child's vm stops the strategy at load_ms or hour_ms; the runner kills the child (SIGKILL) GRACE_MS past either,
 // and at run_ms, whatever the child is doing.
 //
@@ -39,7 +52,8 @@
 // (run_ms), `crashed` (the process ended early: a kill, its memory, an exit), `protocol` (a line off the protocol), and
 // two that are never the strategy's: `setup` (host.mjs found the permission model off or granting more, before any
 // strategy code loaded) and `spawn` (the process could not start). An arm whose runs both finished but answered
-// differently at some path and hour is `nondeterministic`. A failed or nondeterministic arm's blame is:
+// differently at some path and hour is `nondeterministic` (an arm of two runs: a check's head runs once, and a
+// candidate under the screen too). A failed or nondeterministic arm's blame is:
 //   - `house` for the head arm, and for any arm failing `setup` or `spawn`: stage two answers FAULT verify_fault;
 //   - `candidate` for the candidate arm: stage two refuses the submission;
 //   - `tree` for a tree run's one arm: the tree's refusal.
@@ -47,17 +61,20 @@
 // it run); 1 when result.json cannot be written; 2 on bad arguments.
 //
 // RESULT ($MAKEFUN_OUTPUT_DIR/result.json, the desk's /output; --out):
-//   {schema: makefun/sharpe-climb-run/v2, mode: check | tree, node, budgets: {hour_ms, load_ms, run_ms},
+//   {schema: makefun/sharpe-climb-run/v3, mode: check | tree, node, budgets: {hour_ms, load_ms, run_ms},
 //    synthetic: {version, gen_sha256, prior_sha256, prior_version, layout, candidate_tree, head_tree, paths: [the
 //                sha256 of each path's bars, gen.mjs marketDigest], issue},
-//    arms: {head, candidate (check only)}, fault: 'verify_fault' | null}
+//    arms: {head, candidate (a check's, once its head ran whole)}, screen: {t, second, issue} | null (a check's, once
+//    its candidate's first run ran whole), fault: 'verify_fault' | null}
 // with each arm
 //   {strategy, status: ok | failed | nondeterministic, blame, failure: {kind, path, hour, detail} | null,
 //    books: [[[micro-weight per symbol] per scored hour] per path] | null, books_sha256, answers_sha256,
 //    runs: [{ok, paths, hours, failure, answers_sha256, books_sha256, max_load_ms, wall_ms, max_hour_ms}, ...]}
+// `runs` one a run: a check's head 1, its candidate 1 or 2 (2 past the screen), a tree run's arm 2. `screen.t` is the
+// runner's own figure, which stage two never believes: it recomputes the test from the books.
 // `books` are the quantised answers each scored hour holds (engine.mjs booksOf: the answers after hours W - 1 to
 // H - 2 of each path), only on an `ok` arm; books_sha256 is sha256 of JSON.stringify(books), answers_sha256 the same
-// of every answer of every hour (what the two runs are held equal on). `synthetic.issue` names why the markets could
+// of every answer of every hour (what an arm's runs are held equal on). `synthetic.issue` names why the markets could
 // not be made (no arm runs then, and `fault` is verify_fault: they are the house's).
 
 import { spawn } from 'node:child_process';
@@ -69,13 +86,18 @@ import { fileURLToPath } from 'node:url';
 import { booksOf, hourAt, readTargets } from './engine.mjs';
 import { MAX_ANSWER_BYTES, PATH_LINE } from './host.mjs';
 import { generatePaths, readStageOneSynthetic, syntheticInfo, TREE_RUN_DIGEST, treeDigest, treePairsOf } from './synthetic.mjs';
+// A cycle (verify.mjs reads RESULT_SCHEMA, RUNS and targetsDigest from here): neither module uses the other's bindings
+// before its functions run, so either may load first.
+import { screenT } from './verify.mjs';
 
-export const RESULT_SCHEMA = 'makefun/sharpe-climb-run/v2';
+export const RESULT_SCHEMA = 'makefun/sharpe-climb-run/v3';
 export const DEFAULT_BUDGETS = Object.freeze({ hour_ms: 2000, load_ms: 10000, run_ms: 180000 });
 /** How long past the child's own vm timeout the runner waits before it kills the child. */
 export const GRACE_MS = 1000;
-/** Each arm's runs. */
+/** The most runs an arm makes: a tree run's one arm, and a check's candidate past the screen (THE ARMS). */
 export const RUNS = 2;
+/** A check's head arm's runs: its determinism is the whole-tree check's proof (THE ARMS). */
+export const HEAD_RUNS = 1;
 /** The child's heap: two of them never run at once, and the seat has 4 GiB. */
 export const HOST_HEAP_MB = 1024;
 export const HOST = fileURLToPath(new URL('./host.mjs', import.meta.url));
@@ -308,11 +330,42 @@ export function armOf(strategy, runs, blame, paths) {
   return { strategy, status: 'ok', blame: null, failure: null, books, books_sha256: booksSha, answers_sha256: runs[0].answers_sha256, runs: summary };
 }
 
-/** Run one arm RUNS times, one run after the other. */
-export async function runArm(dir, paths, blame, options = {}) {
+/** Run one arm `count` times (RUNS unless named), one run after the other. */
+export async function runArm(dir, paths, blame, options = {}, count = RUNS) {
   const runs = [];
-  for (let r = 0; r < RUNS; r++) runs.push(await runStrategy(dir, paths, options));
+  for (let r = 0; r < count; r++) runs.push(await runStrategy(dir, paths, options));
   return armOf(dir, runs, blame, paths);
+}
+
+/**
+ * THE SCREEN (the header's THE ARMS): {t, second, issue} for an ok head's books and an ok candidate's first run's.
+ * `screen` is verify.mjs screenT unless handed one (a test's). `second` when t is above 0, or when no t could be
+ * computed for a reason other than the test's own (a throw: the second run is the safe side); a null t from the test
+ * itself (no variance, the arms alike every hour) decides nothing, and stage two refuses it on one run as on two.
+ */
+export function screenOf(paths, headBooks, candidateBooks, screen = screenT) {
+  try {
+    const t = screen(paths.map((p) => p.market), headBooks, candidateBooks);
+    if (t === null) return { t: null, second: false, issue: null };
+    if (typeof t !== 'number' || Number.isNaN(t)) return { t: null, second: true, issue: 'the screen gave no number' };
+    return { t: Number.isFinite(t) ? t : null, second: t > 0, issue: null };
+  } catch (e) {
+    return { t: null, second: true, issue: clip(`the screen could not be computed: ${e instanceof Error ? e.message : String(e)}`) };
+  }
+}
+
+/**
+ * A check's candidate arm (THE ARMS): one run, then a second only past the screen against the head arm `head` (an ok
+ * arm). {arm, screen}: screen null when the first run did not run whole (no second run then either).
+ */
+export async function runCandidate(dir, paths, head, options = {}, screen = screenT) {
+  const first = await runStrategy(dir, paths, options);
+  const once = armOf(dir, [first], 'candidate', paths);
+  if (once.status !== 'ok') return { arm: once, screen: null };
+  const s = screenOf(paths, head.books, once.books, screen);
+  if (!s.second) return { arm: once, screen: s };
+  const second = await runStrategy(dir, paths, options);
+  return { arm: armOf(dir, [first, second], 'candidate', paths), screen: s };
 }
 
 /** The trees' digests of a check (./strategy and the head's), or of a tree run: {trees} or {issue}. */
@@ -327,10 +380,11 @@ export function treesOf({ head, strategy, tree }) {
 
 /**
  * Stage one: make the markets, run the arms, and the result (see the header). options {synthetic, head, strategy,
- * tree, budgets, host}: synthetic the hidden input's directory, head and strategy the arms' strategy/ directories.
+ * tree, budgets, host, screen}: synthetic the hidden input's directory, head and strategy the arms' strategy/
+ * directories, screen verify.mjs screenT unless handed one (a test's; the command line never does).
  */
-export async function runStageOne({ synthetic: syntheticDir, head, strategy, tree = false, budgets = DEFAULT_BUDGETS, host = HOST }) {
-  const result = { schema: RESULT_SCHEMA, mode: tree ? 'tree' : 'check', node: process.version, budgets: { ...budgets }, synthetic: null, arms: {}, fault: null };
+export async function runStageOne({ synthetic: syntheticDir, head, strategy, tree = false, budgets = DEFAULT_BUDGETS, host = HOST, screen = screenT }) {
+  const result = { schema: RESULT_SCHEMA, mode: tree ? 'tree' : 'check', node: process.version, budgets: { ...budgets }, synthetic: null, arms: {}, ...(tree ? {} : { screen: null }), fault: null };
   const houseFault = (issue) => {
     result.synthetic = { issue };
     result.fault = 'verify_fault';
@@ -353,9 +407,16 @@ export async function runStageOne({ synthetic: syntheticDir, head, strategy, tre
     result.arms.head = await runArm(strategy, paths, 'tree', options);
     return result;
   }
-  result.arms.head = await runArm(head, paths, 'house', options);
-  result.arms.candidate = await runArm(strategy, paths, 'candidate', options);
-  if (result.arms.head.status !== 'ok' || result.arms.candidate.blame === 'house') result.fault = 'verify_fault';
+  result.arms.head = await runArm(head, paths, 'house', options, HEAD_RUNS);
+  // A head that did not run whole is the house's: no candidate code loads, and stage two FAULTs on `fault`.
+  if (result.arms.head.status !== 'ok') {
+    result.fault = 'verify_fault';
+    return result;
+  }
+  const c = await runCandidate(strategy, paths, result.arms.head, options, screen);
+  result.arms.candidate = c.arm;
+  result.screen = c.screen;
+  if (result.arms.candidate.blame === 'house') result.fault = 'verify_fault';
   return result;
 }
 

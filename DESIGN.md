@@ -102,9 +102,10 @@ the SOL/USDC pool, so every price is USDC, and its open depth has two hops: its 
   - no I/O, no clock and no randomness: no `Date`, `performance`, timers or `Math.random`;
   - `strategy/prng.js` is a seeded generator, for a strategy that wants random draws;
   - the same bars give the same answers, every run.
-- **The budget.** A path's load (its modules and `createStrategy()`) within 10 s; each hour's answer within 2 s; one
-  run of all 256 paths (172,032 hours) within 180 s, so about 1 ms an hour on average, the runner's own time
-  included. Each arm runs twice.
+- **The budget.** A path's load (its modules and `createStrategy()`) within 10 s; each hour's answer within 10 s (the
+  check's `--hour-ms`); one run of all 256 paths (172,032 hours) within 600 s (its `--run-ms`), so about 3.5 ms an
+  hour on average, the runner's own time included. A check runs the head once and the candidate once, and a second
+  time only when its first run beats the head by more than the margin (see "The check").
 - **The gate.** The check refuses code that reaches outside:
   - `process`, `require`, `import()`, `globalThis`, `Function`, `eval`, `Reflect`, `Proxy`;
   - `WebAssembly`, `SharedArrayBuffer`, `Atomics`;
@@ -212,9 +213,11 @@ from the answers the untrusted pod recorded.
 
 1. **Scope.** Every file must be under `strategy/**/*.js` or `docs/changes/*.md`, and the gate must be clean over the
    merged tree. Otherwise the pull request is refused, out of scope or as a policy violation.
-2. **The run.** Each arm runs twice over every path and must answer the same both times, on the contract, every hour.
-   A candidate that crashes, stalls, answers off shape or answers differently between runs is refused. If the head
-   does, that is the house's fault, never the contributor's. Stage one's paths must be the check's own, bar for bar.
+2. **The run.** Each arm runs over every path and must answer on the contract, every hour; an arm that runs twice
+   must answer the same both times (see "The check" for how many runs each arm gets). A candidate that crashes,
+   stalls, answers off shape or answers differently between runs is refused. If the head does, that is the house's
+   fault, never the contributor's. Stage one's paths must be the check's own, bar for bar. Nothing is accepted on one
+   run of the candidate: an accept needs its two runs, alike.
 3. **The floors.** The candidate's mean gross exposure must be at least 0.5, and it must be invested on at least 50%
    of the scored hours. That shuts out the "go to cash" and one-lucky-trade Sharpe ratios.
 4. **The bar.** t must be at least the critical value, with c = max(0.10, 0.05 × max(Ŝ_head, 0)); against a far head
@@ -269,7 +272,23 @@ There are two pods. Neither one alone both runs the code and decides.
   - The runner writes one hour, waits for that hour's answer, then writes the next. So a path's future is never in
     the strategy's memory or readable by it.
   - Only JSON text crosses the boundary.
-  - Each arm runs twice, inside per-load, per-hour and whole-run time budgets.
+  - Every run is inside per-load, per-hour and whole-run time budgets (10 s, 10 s and 600 s).
+- **The runs.** A check is two runs, three for a candidate worth crediting, one at a time:
+  - **The head, once.** Its determinism is proven where it is the tree under check: the whole-tree check runs the
+    head twice and holds the two runs equal. The sandbox takes the clock, the randomness and shared memory away, so
+    the same files answer the same bars the same way; a second run of the head in every check proved nothing new and
+    cost as long as the candidate's run. If the head does not run whole, the candidate does not run at all, and the
+    check is the house's fault.
+  - **The candidate, once,** after the head's run has ended, in another process.
+  - **The screen.** Stage one then computes the paired test on the two arms' books, with the very function stage two
+    judges with, under the default constants (the smallest margin the house may set, so its t is at least the t stage
+    two computes). Only when t is above 0, Δ̂ past the margin, does the candidate run a second time, and the two runs
+    must answer the same. A candidate at or under 0 cannot reach the critical value, 4.25, so it is judged on its one
+    run.
+  - **No accept on one run.** Stage two accepts a candidate only on two runs that answer the same. A candidate that ran
+    once and would be accepted means stage one skipped a run it owed; that is the house's fault, and the check runs
+    afresh.
+  - None of this changes the test, its constants, the paths or the calibration: only how many times each arm runs.
 - **Stage two, trusted.** It regenerates every path, holds each to the digest stage one names, recomputes both books
   with `tools/engine.mjs`, and judges as above.
 
