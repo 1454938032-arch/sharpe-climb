@@ -8,7 +8,9 @@
 //   expect.json         the case store's composed expect: "synthetic/v<N>" {version, gen, gen_sha256, prior,
 //                       prior_sha256, key, layout}, the highest N read (tools/synthetic.mjs), its generator held to
 //                       its sha256 and loaded from this stage's scratch
-//   export/<result>     what tools/run.mjs wrote in stage one (makefun/sharpe-climb-run/v3): of it this stage takes the
+//   export/<result>     what tools/run.mjs wrote in stage one (makefun/sharpe-climb-run/v3; v2 from a head staged
+//                       before the 2-run runner, which ran every arm twice: this stage, the image's, judges every
+//                       head's checks and revalidations): of it this stage takes the
 //                       markets it names (held to its own), each arm's status, blame, failure and `books` alone, and
 //                       believes none of its numbers
 //   files/<path>        the submission's authentic bytes, each held to job.submission's digest and size
@@ -98,6 +100,9 @@ import { ALPHA, booksIssue, COST_STRESS, FAR_CRITICAL, FAR_HEAD_SHARPE, judgePat
 import { pathMatches } from './gate/globs.mjs';
 // A cycle (run.mjs reads screenT from here): neither module uses the other's bindings before its functions run.
 import { RESULT_SCHEMA as RUN_SCHEMA, RUNS, targetsDigest } from './run.mjs';
+
+/** Stage one's result from a head's older runner: every arm ran RUNS times (the header's export/). */
+export const PRIOR_RUN_SCHEMA = 'makefun/sharpe-climb-run/v2';
 import { generatePaths, readStageTwoSynthetic, STRATEGY_DIR, TREE_RUN_DIGEST, treeDigest, treePairsOf } from './synthetic.mjs';
 
 export const MANIFEST_SCHEMA = 'sharpe-climb/verify/v2';
@@ -281,8 +286,9 @@ export function generateFor(s, trees, manifest) {
 }
 
 /**
- * Stage one's result at export/<result_path>, held to this stage's markets: {result, sha256} or {issue} (FAULT
- * verify_fault). It is read for its arms alone; `mode` is the run this stage judges ('check' or 'tree').
+ * Stage one's result at export/<result_path>, held to this stage's markets: {result, sha256, everyTwice} or {issue}
+ * (FAULT verify_fault). It is read for its arms alone; `mode` is the run this stage judges ('check' or 'tree');
+ * `everyTwice` a PRIOR_RUN_SCHEMA result, whose arms each ran RUNS times.
  */
 export function readResult(input, job, markets, mode) {
   let read;
@@ -292,7 +298,7 @@ export function readResult(input, job, markets, mode) {
     return { issue: `stage one's result cannot be read: ${messageOf(e)}` };
   }
   const r = read.value;
-  if (!isObject(r) || r.schema !== RUN_SCHEMA || r.mode !== mode || !isObject(r.arms)) return { issue: `stage one's result is not a ${RUN_SCHEMA} ${mode} run` };
+  if (!isObject(r) || (r.schema !== RUN_SCHEMA && r.schema !== PRIOR_RUN_SCHEMA) || r.mode !== mode || !isObject(r.arms)) return { issue: `stage one's result is not a ${RUN_SCHEMA} or ${PRIOR_RUN_SCHEMA} ${mode} run` };
   if (!isObject(r.synthetic)) return { issue: "stage one's result names no markets" };
   if (typeof r.synthetic.issue === 'string') return { issue: `stage one could not make the markets: ${r.synthetic.issue.slice(0, 500)}` };
   const { s, paths, trees } = markets;
@@ -302,7 +308,7 @@ export function readResult(input, job, markets, mode) {
   if (!Array.isArray(y.paths) || y.paths.length !== paths.length) return { issue: `stage one's result does not name the check's ${paths.length} paths` };
   const off = paths.findIndex((p, i) => y.paths[i] !== p.digest);
   if (off >= 0) return { issue: `stage one's path ${off} is not the bars this stage generates for it` };
-  return { result: r, sha256: read.sha256 };
+  return { result: r, sha256: read.sha256, everyTwice: r.schema === PRIOR_RUN_SCHEMA };
 }
 
 /**
@@ -336,13 +342,14 @@ const failureText = (arm) => {
 /**
  * One arm of stage one's result judged (the header's step 2): {books, digest, runs} for an arm whose answers stand
  * (runs: how many it ran), else {fault} (the house's) or {reject} (the arm's own, `own` naming whose: 'candidate' or
- * 'tree'; null: a check's head). Its runs are counted by whose it is (THE RUNS).
+ * 'tree'; null: a check's head). Its runs are counted by whose it is (THE RUNS), or are RUNS for every arm of a
+ * PRIOR_RUN_SCHEMA result (`everyTwice`).
  */
-export function armOf(arm, markets, name, own) {
+export function armOf(arm, markets, name, own, everyTwice = false) {
   if (!isObject(arm)) return { fault: `stage one's result has no ${name} arm` };
   if (arm.blame === 'house') return { fault: `the ${name} arm failed on the house's side (${failureText(arm)})` };
   if (arm.status === 'ok') {
-    const issue = armShapeIssue(arm, markets, own === 'tree' ? [RUNS, RUNS] : [1, RUNS]);
+    const issue = armShapeIssue(arm, markets, own === 'tree' || everyTwice ? [RUNS, RUNS] : [1, RUNS]);
     if (issue === null) return { books: arm.books, digest: arm.books_sha256, runs: arm.runs.length };
     return own === null ? { fault: `the ${name} arm's books are off their shape: ${issue}` } : { reject: `the ${name} arm's books are off their shape: ${issue}` };
   }
@@ -485,9 +492,9 @@ export async function runVerify({ input, base = BASE, output, env = process.env,
   if (rr.issue) return done('FAULT', 'verify_fault', rr.issue);
   manifest.audit.result_sha256 = rr.sha256;
   if (rr.result.fault !== null && rr.result.fault !== undefined) return done('FAULT', 'verify_fault', `stage one names a fault of the house's (${String(rr.result.fault).slice(0, 80)}): ${['head', 'candidate'].map((a) => (isObject(rr.result.arms[a]) ? `${a} ${failureText(rr.result.arms[a])}` : `${a} absent`)).join('; ')}`);
-  const head = armOf(rr.result.arms.head, markets, 'head', null);
+  const head = armOf(rr.result.arms.head, markets, 'head', null, rr.everyTwice);
   if (head.fault) return done('FAULT', 'verify_fault', head.fault);
-  const cand = armOf(rr.result.arms.candidate, markets, 'candidate', 'candidate');
+  const cand = armOf(rr.result.arms.candidate, markets, 'candidate', 'candidate', rr.everyTwice);
   if (cand.fault) return done('FAULT', 'verify_fault', cand.fault);
   manifest.run = { head: head.digest, candidate: cand.digest ?? null, runs: { head: head.runs, candidate: cand.runs ?? null } };
   if (cand.reject) return done('REJECTED', 'wrong_output', cand.reject);

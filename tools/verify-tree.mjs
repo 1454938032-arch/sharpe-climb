@@ -5,7 +5,7 @@
 //
 //   job.json          {mode: 'tree', cases: {version, sha256}, result_path, ...}
 //   expect.json       the case store's composed expect, read as tools/verify.mjs reads it; the paths generated again
-//   export/<result>   stage one's result (makefun/sharpe-climb-run/v3, mode `tree`): the markets it names held to this
+//   export/<result>   stage one's result (makefun/sharpe-climb-run/v3, or v2 from an older head's runner; mode `tree`): the markets it names held to this
 //                     stage's, its one arm's status, blame, failure and books alone, every figure recomputed here
 //   head/<path>       the head's tree (verify_reads `head`); with none staged, the image's /base
 //
